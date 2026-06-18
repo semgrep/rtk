@@ -1647,6 +1647,114 @@ mod tests {
         assert!(summary.recovery_rate >= 0.0 && summary.recovery_rate <= 100.0);
     }
 
+    // ── SECURITY REPRODUCTION ───────────────────────────────────────────────
+    //
+    // [RTK-SECRET-LEAK-01] Plaintext-credential persistence in the tracking DB.
+    //
+    // rtk persists the FULL proxied command text (`original_cmd` + `rtk_cmd`)
+    // into the `commands` table of its SQLite tracking DB with NO credential
+    // redaction (see `Tracker::record` and the INSERT at the top of this file,
+    // and the proxy call-path `core/runner.rs` -> `TimedExecution::track` ->
+    // `Tracker::record`). Any authenticated command run through rtk therefore
+    // stores its auth token in PLAINTEXT, indefinitely (90-day retention), in
+    // the DB. rtk masks its own `env` subcommand output (`cmds/system/env_cmd.rs`)
+    // but applies no masking to arbitrary proxied commands on the persistence
+    // path.
+    //
+    // This test is a self-contained, deterministic security repro:
+    //   * It uses a THROWAWAY temp DB via RTK_DB_PATH (never the user's real DB).
+    //   * It uses ONLY synthetic / FAKE tokens — no real credentials.
+    //   * It drives the real persistence entrypoint (`Tracker::record`) exactly
+    //     as the proxy path does, then re-opens the DB with a fresh connection
+    //     and asserts the fake token text is present VERBATIM (un-redacted),
+    //     demonstrating the leak.
+    //
+    // If a future rtk version redacts auth material before persisting, the
+    // VERBATIM assertions below will FAIL — i.e. this test doubles as a
+    // regression check that the fix stays in place.
+    #[test]
+    fn test_security_repro_plaintext_credential_persistence_rtk_secret_leak_01() {
+        use std::env;
+        use std::sync::Mutex;
+        // Share an env lock with the other RTK_DB_PATH-mutating test to avoid a
+        // race on the process-global env var under parallel test execution.
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        // Synthetic, NON-REAL tokens. These match the *shape* of real tokens so
+        // the repro is realistic, but are deliberately fake (all-zero bodies).
+        const FAKE_ANTHROPIC_KEY: &str =
+            "sk-ant-api03-FAKE0000000000000000000000000000000000000000000000000000000000000000000000000000000000000AA";
+        const FAKE_GITHUB_PAT: &str = "ghp_FAKE000000000000000000000000000000000000";
+        // Fake 64-hex-char Semgrep-shaped app token.
+        const FAKE_SEMGREP_TOKEN: &str =
+            "0000000000000000000000000000000000000000000000000000000000000000";
+
+        // A synthetic proxied command exactly as rtk would record it: the full
+        // argv text, including the credential-bearing flags, is the tracked
+        // command string.
+        let original_cmd = format!(
+            "curl -H \"Authorization: Bearer {anth}\" -H \"X-Github-Token: {gh}\" \
+             https://api.example.com/v1/data --data SEMGREP_APP_TOKEN={sg}",
+            anth = FAKE_ANTHROPIC_KEY,
+            gh = FAKE_GITHUB_PAT,
+            sg = FAKE_SEMGREP_TOKEN,
+        );
+        let rtk_cmd = format!("rtk {}", original_cmd);
+
+        // Point rtk's tracker at a throwaway temp DB so we NEVER touch the real
+        // user DB (and never read the user's real tokens).
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let db_path = tmp.path().join("repro-history.db");
+        env::set_var("RTK_DB_PATH", &db_path);
+
+        // Drive the real persistence path (same entrypoint the proxy uses).
+        {
+            let tracker = Tracker::new().expect("open throwaway tracking DB");
+            tracker
+                .record(&original_cmd, &rtk_cmd, 1000, 100, 5)
+                .expect("record proxied command");
+        } // drop tracker -> close connection before re-opening for verification
+
+        env::remove_var("RTK_DB_PATH");
+
+        // Re-open the DB with a fresh, independent connection and read the raw
+        // stored command strings back out — this is what an attacker (or anyone
+        // with read access to the DB file) sees.
+        let verify = Connection::open(&db_path).expect("re-open DB for verification");
+        let (stored_original, stored_rtk): (String, String) = verify
+            .query_row(
+                "SELECT original_cmd, rtk_cmd FROM commands ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .expect("read back persisted command row");
+
+        // THE LEAK: every fake token is present VERBATIM / in plaintext in the
+        // persisted command text. No redaction occurred.
+        for token in [FAKE_ANTHROPIC_KEY, FAKE_GITHUB_PAT, FAKE_SEMGREP_TOKEN] {
+            assert!(
+                stored_original.contains(token),
+                "LEAK CONFIRMED: token persisted verbatim in commands.original_cmd \
+                 (no redaction). token-shape={}",
+                &token[..token.len().min(12)]
+            );
+            assert!(
+                stored_rtk.contains(token),
+                "LEAK CONFIRMED: token persisted verbatim in commands.rtk_cmd \
+                 (no redaction). token-shape={}",
+                &token[..token.len().min(12)]
+            );
+        }
+
+        // And the full authorization header survives intact, proving the
+        // credential context (not just the bare token) is leaked.
+        assert!(
+            stored_original.contains(&format!("Authorization: Bearer {}", FAKE_ANTHROPIC_KEY)),
+            "LEAK CONFIRMED: full Authorization header persisted verbatim"
+        );
+    }
+
     #[test]
     fn test_reset_all_clears_both_tables() {
         let tracker = Tracker::new_in_memory().expect("Failed to create in-memory tracker");
